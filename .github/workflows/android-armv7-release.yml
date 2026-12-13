@@ -24,6 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The Android port's source is the zip you uploaded to this repository.
+      # This replaces the repository's own files with the zip's files.
       - name: Unpack the uploaded source zip
         run: |
           set -eu
@@ -33,24 +35,33 @@ jobs:
           mkdir /tmp/src
           unzip -q "$ZIP" -d /tmp/src
           TOP=$(ls -d /tmp/src/*/ | head -1)
-          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name '*.zip' -exec rm -rf {} +
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name '*.zip' ! -name optpatch.py -exec rm -rf {} +
           cp -a "${TOP}." .
           test -f port/android/app/build.gradle
           echo "unpacked OK"
 
+      # The port is arm64-only on paper, but its 32-bit code path (the i386 Linux build)
+      # already exists. These three one-line edits switch the Android build to 32-bit ARM.
       - name: Patch the port for 32-bit ARM
         run: |
           set -eu
+          # 1. let the compat header accept 32-bit ARM (it only allows i386, x86-64, aarch64)
           sed -i 's/^#if !defined(__i386__) && !defined(__x86_64__) && !defined(__aarch64__)$/#if !defined(__i386__) \&\& !defined(__x86_64__) \&\& !defined(__aarch64__) \&\& !defined(__arm__)/' port/linux/include/gtasa_linux_compat.h
           grep -q 'defined(__arm__)' port/linux/include/gtasa_linux_compat.h
+          # 2. package the armeabi-v7a ABI instead of arm64-v8a
           sed -i "s/abiFilters 'arm64-v8a'/abiFilters 'armeabi-v7a'/" port/android/app/build.gradle
           grep -q "abiFilters 'armeabi-v7a'" port/android/app/build.gradle
+          # 3. build OpenAL Soft for armeabi-v7a
           sed -i 's/-DANDROID_ABI=arm64-v8a/-DANDROID_ABI=armeabi-v7a/' port/android/tools/fetch-openal.sh
           grep -q 'ANDROID_ABI=armeabi-v7a' port/android/tools/fetch-openal.sh
+          # 4. the game is C++, but the port only asks for -O2 on C files: ask for it on C++ too
           sed -i "s/cFlags '-O2'/cFlags '-O2'\n                cppFlags '-O2'/" port/android/app/build.gradle
           grep -q "cppFlags '-O2'" port/android/app/build.gradle
+          # 5. no lint check in the release build (it only slows the build down)
           sed -i "0,/^android {/s//android {\n    lint { checkReleaseBuilds false }/" port/android/app/build.gradle
           grep -q "checkReleaseBuilds false" port/android/app/build.gradle
+          # 6. pixel shaders in high precision (the port asks for half precision, which smears
+          #    tiled textures and can blow out colours on some phone GPUs)
           if [ "${{ inputs.highp }}" = "true" ]; then
             F=port/linux/renderer/RWMBR/SDK/rq/es2/RQES2ShaderBuilder.cpp
             sed -i 's/precision mediump float;/precision highp float;/g; s/varying mediump /varying highp /g' $F
@@ -61,6 +72,8 @@ jobs:
           fi
           echo "patched OK"
 
+      # The extra patches below are optional: if one of them does not compile, the build is
+      # repeated without them, so you always get an app. These are the files they change.
       - name: Save the files the extra patches change
         run: |
           set -eu
@@ -70,122 +83,403 @@ jobs:
           done
           echo saved
 
-      - name: Patch the D-pad for lowriders
+      - name: Apply the extra patches (optpatch.py)
+        run: python3 optpatch.py
+
+      - name: Cache SDL2
+        uses: actions/cache@v4
+        with:
+          path: port/android/third_party/SDL2
+          key: sdl2-2.30.9
+
+      - name: Cache OpenAL Soft
+        uses: actions/cache@v4
+        with:
+          path: port/android/third_party/openal
+          key: openal-1.23.1-ndk26-armv7
+
+      - name: Cache EAX header
+        uses: actions/cache@v4
+        with:
+          path: deps/eax40
+          key: eax40-1.6.3
+
+      - name: Fetch SDL2
+        run: sh port/android/tools/fetch-sdl2.sh
+
+      - name: Cache RenderWare headers
+        uses: actions/cache@v4
+        with:
+          path: port/android/third_party/rw36
+          key: rw36-${{ hashFiles('tools/deps-zip.sha256') }}
+
+      - name: Fetch RenderWare headers
+        run: sh port/android/tools/fetch-rw36.sh
+
+      - name: Fetch EAX header
+        run: sh port/android/tools/fetch-eax.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK packages
+        run: |
+          SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          echo "using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;26.1.10909125" \
+            "cmake;3.22.1"
+
+      - name: Fetch OpenAL Soft (armeabi-v7a)
+        run: sh port/android/tools/fetch-openal.sh
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        working-directory: port/android
+        run: |
+          if gradle assembleRelease --no-daemon --stacktrace; then
+            echo "Extra patches (lowrider D-pad, fog check, layout editor): INCLUDED" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::The build failed with the extra patches. Building again without them."
+            for f in port/linux/platform/osw_linux.cpp port/linux/platform/window_sdl2.cpp port/linux/renderer/RWMBR/SDK/gl2toes2/ImplEnvMap.cpp port/android/app/src/main/java/mu/alma/gtasa/port/TouchControlsView.java; do
+              cp "/tmp/orig/$f" "$GITHUB_WORKSPACE/$f"
+            done
+            gradle assembleRelease --no-daemon --stacktrace
+            echo "Extra patches: SKIPPED (they did not compile)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify the 32-bit libraries
         run: |
           python3 - <<'PY'
-          import sys
+          import os, subprocess, sys, zipfile
 
-          def patch(path, old, new):
-              s = open(path).read()
-              if s.count(old) != 1:
-                  sys.exit("patch anchor not found exactly once in " + path)
-              open(path, "w").write(s.replace(old, new, 1))
-
-          patch("port/linux/platform/osw_linux.cpp",
-                "    return CTheScripts::bMiniGameInProgress != 0;\n}\n",
-                "    return CTheScripts::bMiniGameInProgress != 0;\n}\n"
-                "\n"
-                "// Whether the player sits in a car with hydraulics (a lowrider)\n"
-                "extern \"C\" bool PortPlayerInLowrider(void)\n"
-                "{\n"
-                "    CVehicle *vehicle = FindPlayerVehicle(-1, false);\n"
-                "    return vehicle != NULL && (vehicle->hFlagsLocal & HF_HYDRAULICS_INSTALLED) != 0;\n"
-                "}\n")
-
-          patch("port/linux/platform/window_sdl2.cpp",
-                "extern \"C\" bool PortMiniGameInProgress(void);\n",
-                "extern \"C\" bool PortMiniGameInProgress(void);\n"
-                "extern \"C\" bool PortPlayerInLowrider(void);\n")
-
-          patch("port/linux/platform/window_sdl2.cpp",
-                "        state->axes[PORT_PAD_AXIS_Y] = y;\n    }\n",
-                "        state->axes[PORT_PAD_AXIS_Y] = y;\n    }\n"
-                "    // a lowrider's suspension is the right stick: the D-pad pushes it too\n"
-                "    if (index == 0 && PortPlayerInLowrider()) {\n"
-                "        int rx = state->axes[PORT_PAD_AXIS_Z];\n"
-                "        int ry = state->axes[PORT_PAD_AXIS_RZ];\n"
-                "        if (state->buttons[13])\n"
-                "            rx = 32767;\n"
-                "        else if (state->buttons[15])\n"
-                "            rx = -32767;\n"
-                "        if (state->buttons[14])\n"
-                "            ry = 32767;\n"
-                "        else if (state->buttons[12])\n"
-                "            ry = -32767;\n"
-                "        state->axes[PORT_PAD_AXIS_Z] = rx;\n"
-                "        state->axes[PORT_PAD_AXIS_RZ] = ry;\n"
-                "    }\n")
-          print("lowrider D-pad patched OK")
+          apk = "port/android/app/build/outputs/apk/release/app-release.apk"
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              if "lib/armeabi-v7a/libSDL2.so" not in names:
+                  sys.exit("APK has no lib/armeabi-v7a/libSDL2.so")
+              member = "lib/armeabi-v7a/libmain.so"
+              z.extract(member, "/tmp/apkcheck")
+          path = "/tmp/apkcheck/" + member
+          header = subprocess.check_output(["readelf", "-h", "-W", path], text=True)
+          if "ELF32" not in header or "ARM" not in header:
+              sys.exit("libmain.so is not a 32-bit ARM library:\n" + header)
+          symbols = subprocess.check_output(["readelf", "--dyn-syms", "-W", path], text=True)
+          if "SDL_main" not in symbols:
+              sys.exit("libmain.so is missing the SDL_main export")
+          if "gtasa_main" not in symbols:
+              print("warning: gtasa_main is not an exported symbol")
+          size = os.path.getsize(apk)
+          if size < 2 * 1024 * 1024:
+              sys.exit("APK is only %d bytes: the game was not linked" % size)
+          print("32-bit ARM libmain.so OK, APK %d bytes" % size)
           PY
 
-      - name: Patch the fog check and the layout editor
-        run: |
-          python3 - <<'PY'
-          import sys
+      - name: Upload unstripped libraries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtasa-android-armv7-release-unstripped
+          path: port/android/app/build/intermediates/cxx/**/obj/armeabi-v7a/*.so
+          if-no-files-found: warn
 
-          def patch(path, old, new):
-              s = open(path).read()
-              if s.count(old) != 1:
-                  sys.exit("patch anchor not found exactly once in %s: %r" % (path, old[:60]))
-              open(path, "w").write(s.replace(old, new, 1))
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtasa-android-armv7-release-apk
+          path: port/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          # Extra patches for the GTA SA Android port: lowrider D-pad, fog check, layout editor.
+# The build workflow runs this from the repository root after unpacking the source zip.
+import sys
 
-          # ---------------------------------------------------------------- fog safety
-          FOG = "port/linux/renderer/RWMBR/SDK/gl2toes2/ImplEnvMap.cpp"
-          patch(FOG, '#include <string.h>\n#include "stubbedgl.h"',
-                '#include <stdio.h>\n#include <string.h>\n#include "stubbedgl.h"')
-          patch(FOG,
-                'void emu_DistanceFogSetup(GLfloat minDistance, GLfloat maxDistance, GLfloat red, GLfloat green, GLfloat blue)\n{\n',
-                r'''void emu_DistanceFogSetup(GLfloat minDistance, GLfloat maxDistance, GLfloat red, GLfloat green, GLfloat blue)
-          {
-              // A fog range that is not a number, or that ends before it starts, fogs the whole screen
-              // white. Keep the last good range and say so in the log (a few lines only).
-              if (!(maxDistance > minDistance + 1.0f) || !(minDistance > -1.0e6f) || !(maxDistance < 1.0e7f))
-              {
-                  static int badFogLogged = 0;
-                  if (badFogLogged < 30)
-                  {
-                      badFogLogged++;
-                      fprintf(stderr, "fog: ignored bad range start %f end %f\n", (double)minDistance, (double)maxDistance);
-                  }
-                  minDistance = emu_fogdistances[0];
-                  maxDistance = emu_fogdistances[1];
-              }
-              if (maxDistance < 150.0f && (emu_fogdistances[0] != minDistance || emu_fogdistances[1] != maxDistance))
-              {
-                  static int shortFogLogged = 0;
-                  if (shortFogLogged < 30)
-                  {
-                      shortFogLogged++;
-                      fprintf(stderr, "fog: short range start %.1f end %.1f colour %.2f %.2f %.2f\n", (double)minDistance,
-                              (double)maxDistance, (double)red, (double)green, (double)blue);
-                  }
-              }
-          ''')
+def patch(path, old, new):
+    s = open(path).read()
+    if s.count(old) != 1:
+        sys.exit("patch anchor not found exactly once in %s: %r" % (path, old[:60]))
+    open(path, "w").write(s.replace(old, new, 1))
 
-          # ------------------------------------------------------------ layout editor
-          TC = "port/android/app/src/main/java/mu/alma/gtasa/port/TouchControlsView.java"
+# ------------------------------------------------------------ lowrider D-pad
+patch("port/linux/platform/osw_linux.cpp",
+      "    return CTheScripts::bMiniGameInProgress != 0;\n}\n",
+      "    return CTheScripts::bMiniGameInProgress != 0;\n}\n"
+      "\n"
+      "// Whether the player sits in a car with hydraulics (a lowrider)\n"
+      "extern \"C\" bool PortPlayerInLowrider(void)\n"
+      "{\n"
+      "    CVehicle *vehicle = FindPlayerVehicle(-1, false);\n"
+      "    return vehicle != NULL && (vehicle->hFlagsLocal & HF_HYDRAULICS_INSTALLED) != 0;\n"
+      "}\n")
 
-          patch(TC, "        float x, y, r;\n        int pointerId = -1;\n        boolean pressed;\n",
-                "        float x, y, r;\n        int pointerId = -1;\n        boolean pressed;\n"
-                "        float ox, oy, os = 1f;  // the player's layout: offset as a fraction of the screen, size factor\n")
+patch("port/linux/platform/window_sdl2.cpp",
+      "extern \"C\" bool PortMiniGameInProgress(void);\n",
+      "extern \"C\" bool PortMiniGameInProgress(void);\n"
+      "extern \"C\" bool PortPlayerInLowrider(void);\n")
 
-          patch(TC, "        labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));\n    }\n",
-                "        labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));\n        loadLayout();\n    }\n")
+patch("port/linux/platform/window_sdl2.cpp",
+      "        state->axes[PORT_PAD_AXIS_Y] = y;\n    }\n",
+      "        state->axes[PORT_PAD_AXIS_Y] = y;\n    }\n"
+      "    // a lowrider's suspension is the right stick: the D-pad pushes it too\n"
+      "    if (index == 0 && PortPlayerInLowrider()) {\n"
+      "        int rx = state->axes[PORT_PAD_AXIS_Z];\n"
+      "        int ry = state->axes[PORT_PAD_AXIS_RZ];\n"
+      "        if (state->buttons[13])\n"
+      "            rx = 32767;\n"
+      "        else if (state->buttons[15])\n"
+      "            rx = -32767;\n"
+      "        if (state->buttons[14])\n"
+      "            ry = 32767;\n"
+      "        else if (state->buttons[12])\n"
+      "            ry = -32767;\n"
+      "        state->axes[PORT_PAD_AXIS_Z] = rx;\n"
+      "        state->axes[PORT_PAD_AXIS_RZ] = ry;\n"
+      "    }\n")
 
-          patch(TC, '                .setNegativeButton("Close", null)\n                .show();\n    }\n\n    private void showCheatGroup(final int group) {\n',
-                r'''                .setPositiveButton("Edit layout", new DialogInterface.OnClickListener() {
-                      @Override
-                      public void onClick(DialogInterface dialog, int which) {
-                          releaseAll();
-                          editing = true;
-                          relayout();
-                          invalidate();
-                      }
-                  })
-                  .setNegativeButton("Close", null)
-                  .show();
-          }
+# ---------------------------------------------------------------- fog safety
+FOG = "port/linux/renderer/RWMBR/SDK/gl2toes2/ImplEnvMap.cpp"
+patch(FOG, '#include <string.h>\n#include "stubbedgl.h"',
+      '#include <stdio.h>\n#include <string.h>\n#include "stubbedgl.h"')
+patch(FOG,
+      'void emu_DistanceFogSetup(GLfloat minDistance, GLfloat maxDistance, GLfloat red, GLfloat green, GLfloat blue)\n{\n',
+      r'''void emu_DistanceFogSetup(GLfloat minDistance, GLfloat maxDistance, GLfloat red, GLfloat green, GLfloat blue)
+{
+    // A fog range that is not a number, or that ends before it starts, fogs the whole screen
+    // white. Keep the last good range and say so in the log (a few lines only).
+    if (!(maxDistance > minDistance + 1.0f) || !(minDistance > -1.0e6f) || !(maxDistance < 1.0e7f))
+    {
+        static int badFogLogged = 0;
+        if (badFogLogged < 30)
+        {
+            badFogLogged++;
+            fprintf(stderr, "fog: ignored bad range start %f end %f\n", (double)minDistance, (double)maxDistance);
+        }
+        minDistance = emu_fogdistances[0];
+        maxDistance = emu_fogdistances[1];
+    }
+    if (maxDistance < 150.0f && (emu_fogdistances[0] != minDistance || emu_fogdistances[1] != maxDistance))
+    {
+        static int shortFogLogged = 0;
+        if (shortFogLogged < 30)
+        {
+            shortFogLogged++;
+            fprintf(stderr, "fog: short range start %.1f end %.1f colour %.2f %.2f %.2f\n", (double)minDistance,
+                    (double)maxDistance, (double)red, (double)green, (double)blue);
+        }
+    }
+''')
 
-          private void showCheatGroup(final int group) {
-          ''')
-          PY
+# ------------------------------------------------------------ layout editor
+TC = "port/android/app/src/main/java/mu/alma/gtasa/port/TouchControlsView.java"
+
+patch(TC, "        float x, y, r;\n        int pointerId = -1;\n        boolean pressed;\n",
+      "        float x, y, r;\n        int pointerId = -1;\n        boolean pressed;\n"
+      "        float ox, oy, os = 1f;  // the player's layout: offset as a fraction of the screen, size factor\n")
+
+patch(TC, "        labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));\n    }\n",
+      "        labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));\n        loadLayout();\n    }\n")
+
+patch(TC, '                .setNegativeButton("Close", null)\n                .show();\n    }\n\n    private void showCheatGroup(final int group) {\n',
+      r'''                .setPositiveButton("Edit layout", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        releaseAll();
+                        editing = true;
+                        relayout();
+                        invalidate();
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showCheatGroup(final int group) {
+''')
+
+patch(TC, "            c.r = unit * c.nr * scale;\n        }\n    }\n",
+      "            c.r = unit * c.nr * scale;\n        }\n        applyUserLayout(w, h);\n    }\n")
+
+patch(TC, "            if (!c.visible(inVehicle, frontend))\n                continue;\n            int accent = accentColor(c);\n",
+      "            if (!editing && !c.visible(inVehicle, frontend))\n                continue;\n            int accent = accentColor(c);\n")
+
+patch(TC, "        // a small build tag, so a screenshot shows which controls are running\n",
+      "        drawEditor(canvas);\n\n        // a small build tag, so a screenshot shows which controls are running\n")
+
+patch(TC, "    public boolean onTouchEvent(MotionEvent event) {\n",
+      "    public boolean onTouchEvent(MotionEvent event) {\n        if (editing)\n            return handleEditTouch(event);\n")
+
+patch(TC, "    // ---- drawing ---------------------------------------------------------\n",
+      r'''    // ---- layout editor ---------------------------------------------------
+    // Cheats panel -> Edit layout: drag a button to move it, tap it to change its size.
+    // The changes are kept per button in the app's preferences.
+
+    private boolean editing;
+    private Control editControl;
+    private boolean editMoved;
+    private float editStartX, editStartY, editLastX, editLastY;
+    private final RectF editRect = new RectF();
+
+    private void loadLayout() {
+        android.content.SharedPreferences p = getContext().getSharedPreferences("touch_layout", Context.MODE_PRIVATE);
+        for (Control c : controls) {
+            c.ox = p.getFloat(c.label + ".ox", 0f);
+            c.oy = p.getFloat(c.label + ".oy", 0f);
+            c.os = p.getFloat(c.label + ".os", 1f);
+        }
+    }
+
+    private void saveLayout() {
+        android.content.SharedPreferences.Editor e =
+                getContext().getSharedPreferences("touch_layout", Context.MODE_PRIVATE).edit();
+        for (Control c : controls) {
+            e.putFloat(c.label + ".ox", c.ox);
+            e.putFloat(c.label + ".oy", c.oy);
+            e.putFloat(c.label + ".os", c.os);
+        }
+        e.apply();
+    }
+
+    private void resetLayout() {
+        for (Control c : controls) {
+            c.ox = 0f;
+            c.oy = 0f;
+            c.os = 1f;
+        }
+        relayout();
+    }
+
+    private void applyUserLayout(int w, int h) {
+        for (Control c : controls) {
+            c.x += c.ox * w;
+            c.y += c.oy * h;
+            c.r *= c.os;
+        }
+    }
+
+    private void relayout() {
+        onSizeChanged(getWidth(), getHeight(), getWidth(), getHeight());
+    }
+
+    // which = 0: RESET, 1: DONE
+    private RectF editButton(int which) {
+        float w = getWidth();
+        float h = getHeight();
+        float cx = w * (which == 0 ? 0.40f : 0.60f);
+        float halfW = w * 0.085f;
+        float halfH = h * 0.055f;
+        editRect.set(cx - halfW, h * 0.50f - halfH, cx + halfW, h * 0.50f + halfH);
+        return editRect;
+    }
+
+    private Control editHit(float x, float y) {
+        Control best = null;
+        float bestDistance = 1.3f;
+        for (Control c : controls) {
+            float d = hitDistance(c, x, y);
+            if (d < bestDistance) {
+                bestDistance = d;
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    private boolean handleEditTouch(MotionEvent event) {
+        float x = event.getX();
+        float y = event.getY();
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                editMoved = false;
+                editControl = null;
+                editStartX = x;
+                editStartY = y;
+                editLastX = x;
+                editLastY = y;
+                if (editButton(0).contains(x, y)) {
+                    resetLayout();
+                } else if (editButton(1).contains(x, y)) {
+                    editing = false;
+                    saveLayout();
+                } else {
+                    editControl = editHit(x, y);
+                }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (editControl != null) {
+                    if (!editMoved && Math.hypot(x - editStartX, y - editStartY) > tapSlop())
+                        editMoved = true;
+                    if (editMoved) {
+                        float w = getWidth();
+                        float h = getHeight();
+                        editControl.ox += (x - editLastX) / w;
+                        editControl.oy += (y - editLastY) / h;
+                        editLastX = x;
+                        editLastY = y;
+                        relayout();
+                        // keep the button on the screen
+                        if (editControl.x < 0f)
+                            editControl.ox += -editControl.x / w;
+                        else if (editControl.x > w)
+                            editControl.ox -= (editControl.x - w) / w;
+                        if (editControl.y < 0f)
+                            editControl.oy += -editControl.y / h;
+                        else if (editControl.y > h)
+                            editControl.oy -= (editControl.y - h) / h;
+                        relayout();
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                if (editControl != null && !editMoved) {
+                    float s = editControl.os;
+                    editControl.os = s < 0.9f ? 1.0f : (s < 1.1f ? 1.25f : (s < 1.4f ? 1.5f : 0.75f));
+                    relayout();
+                }
+                editControl = null;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                editControl = null;
+                break;
+            default:
+                break;
+        }
+        invalidate();
+        return true;
+    }
+
+    private void drawEditor(Canvas canvas) {
+        if (!editing)
+            return;
+        float w = getWidth();
+        float h = getHeight();
+        labelPaint.setColor(Color.WHITE);
+        labelPaint.setTextSize(Math.max(18f, w * 0.022f));
+        canvas.drawText("EDIT LAYOUT: drag a button to move it, tap it to resize", w * 0.5f, h * 0.40f, labelPaint);
+        for (int i = 0; i < 2; i++) {
+            RectF r = editButton(i);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(Color.argb(220, 20, 22, 26));
+            canvas.drawRoundRect(r, r.height() * 0.5f, r.height() * 0.5f, fill);
+            border.setStyle(Paint.Style.STROKE);
+            border.setStrokeWidth(3f);
+            border.setColor(i == 1 ? 0xFF9BE59B : 0xFFFF9B9B);
+            canvas.drawRoundRect(r, r.height() * 0.5f, r.height() * 0.5f, border);
+            labelPaint.setColor(Color.WHITE);
+            labelPaint.setTextSize(Math.max(18f, w * 0.022f));
+            canvas.drawText(i == 0 ? "RESET" : "DONE", r.centerX(), r.centerY() + labelPaint.getTextSize() * 0.35f,
+                    labelPaint);
+        }
+    }
+
+    // ---- drawing ---------------------------------------------------------
+''')
+print("extra patches applied OK")
