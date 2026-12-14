@@ -61,6 +61,214 @@ jobs:
           fi
           echo "patched OK"
 
+      - name: Add the cheat menu
+        continue-on-error: true
+        run: |
+          MAIN=port/android/app/src/main/cpp/main.c
+          cp "$MAIN" /tmp/main.c.orig
+          if python3 - <<'PY'
+          import os, sys
+
+          def patch(path, old, new):
+              s = open(path).read()
+              if s.count(old) != 1:
+                  sys.exit("patch anchor not found exactly once in %s: %r" % (path, old[:60]))
+              open(path, "w").write(s.replace(old, new, 1))
+
+          MAIN = "port/android/app/src/main/cpp/main.c"
+          TC = "port/android/app/src/main/java/mu/alma/gtasa/port/TouchControlsView.java"
+
+          patch(MAIN,
+                "JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeRadarTap(JNIEnv *env, jclass clazz, jfloat x,\n",
+                r'''/* ---- the cheat menu (CheatMenu.java, added to the 1.1.1 app) --------------- */
+
+          JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_CheatMenu_nativeCheat(JNIEnv *env, jclass clazz, jstring code)
+          {
+              const char *text;
+
+              (void)clazz;
+              if (!code)
+                  return;
+              text = (*env)->GetStringUTFChars(env, code, NULL);
+              if (text) {
+                  PortCheatRequest(text);
+                  (*env)->ReleaseStringUTFChars(env, code, text);
+              }
+          }
+
+          /* SELECT and START pressed together open the cheat menu. */
+          static int cheat_select_down;
+          static int cheat_start_down;
+          static int cheat_menu_ready = 1;
+
+          static void port_cheat_gesture(JNIEnv *env, int button, int down)
+          {
+              jclass menu;
+              jmethodID show;
+              jobject activity;
+
+              if (button == SDL_CONTROLLER_BUTTON_BACK)
+                  cheat_select_down = down;
+              else if (button == SDL_CONTROLLER_BUTTON_START)
+                  cheat_start_down = down;
+              else
+                  return;
+              if (!cheat_select_down || !cheat_start_down) {
+                  if (!cheat_select_down && !cheat_start_down)
+                      cheat_menu_ready = 1;
+                  return;
+              }
+              if (!cheat_menu_ready)
+                  return;
+              cheat_menu_ready = 0;
+              /* the dialog takes the touches away, so the "up" events never come: start clean */
+              cheat_select_down = 0;
+              cheat_start_down = 0;
+              activity = (jobject)SDL_AndroidGetActivity();
+              menu = (*env)->FindClass(env, "mu/alma/gtasa/port/CheatMenu");
+              if (!menu) {
+                  (*env)->ExceptionClear(env);
+                  return;
+              }
+              show = (*env)->GetStaticMethodID(env, menu, "show", "(Landroid/app/Activity;)V");
+              if (show && activity)
+                  (*env)->CallStaticVoidMethod(env, menu, show, activity);
+              if ((*env)->ExceptionCheck(env))
+                  (*env)->ExceptionClear(env);
+              if (activity)
+                  (*env)->DeleteLocalRef(env, activity);
+              (*env)->DeleteLocalRef(env, menu);
+          }
+
+          JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeRadarTap(JNIEnv *env, jclass clazz, jfloat x,
+          ''')
+
+          patch(MAIN, "    (void)env;\n    (void)clazz;\n    PortVirtualPadButton((int)button, down ? 1 : 0);\n}\n",
+                "    (void)clazz;\n    port_cheat_gesture(env, (int)button, down ? 1 : 0);\n    PortVirtualPadButton((int)button, down ? 1 : 0);\n}\n")
+
+          src = open(TC).read()
+          a = src.index("    private static final String[] CHEAT_GROUPS = {")
+          b = src.index("    private static int cheatCount(int group) {")
+          data = src[a:b].rstrip() + "\n"
+
+          java = r'''package mu.alma.gtasa.port;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.DialogInterface;
+          import android.text.InputType;
+          import android.widget.EditText;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** The 1.0.6 cheat menu, opened with SELECT + START on top of the 1.1.1 screens. */
+          public final class CheatMenu {
+              private CheatMenu() {
+              }
+
+          @@DATA@@
+              private static int cheatCount(int group) {
+                  int count = 0;
+                  for (String[] cheat : CHEATS) {
+                      if (Integer.parseInt(cheat[2]) == group)
+                          count++;
+                  }
+                  return count;
+              }
+
+              public static void show(final Activity activity) {
+                  activity.runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          showGroups(activity);
+                      }
+                  });
+              }
+
+              private static void showGroups(final Activity activity) {
+                  String[] labels = new String[CHEAT_GROUPS.length];
+                  for (int i = 0; i < CHEAT_GROUPS.length; i++)
+                      labels[i] = CHEAT_GROUPS[i] + " (" + cheatCount(i) + ")";
+                  new AlertDialog.Builder(activity)
+                          .setTitle("Cheats")
+                          .setItems(labels, new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface dialog, int which) {
+                                  showGroup(activity, which);
+                              }
+                          })
+                          .setNeutralButton("Type a code", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface dialog, int which) {
+                                  showCodeEntry(activity);
+                              }
+                          })
+                          .setNegativeButton("Close", null)
+                          .show();
+              }
+
+              private static void showGroup(final Activity activity, final int group) {
+                  final List<String[]> items = new ArrayList<String[]>();
+                  final List<String> labels = new ArrayList<String>();
+                  for (String[] cheat : CHEATS) {
+                      if (Integer.parseInt(cheat[2]) == group) {
+                          items.add(cheat);
+                          labels.add(cheat[0] + "  -  " + cheat[1]);
+                      }
+                  }
+                  new AlertDialog.Builder(activity)
+                          .setTitle(CHEAT_GROUPS[group])
+                          .setItems(labels.toArray(new String[labels.size()]), new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface dialog, int which) {
+                                  nativeCheat(items.get(which)[1]);
+                              }
+                          })
+                          .setNeutralButton("Back", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface dialog, int which) {
+                                  showGroups(activity);
+                              }
+                          })
+                          .setNegativeButton("Close", null)
+                          .show();
+              }
+
+              private static void showCodeEntry(Activity activity) {
+                  final EditText input = new EditText(activity);
+                  input.setSingleLine(true);
+                  input.setHint("INEEDSOMEHELP");
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+                  new AlertDialog.Builder(activity)
+                          .setTitle("Cheat code")
+                          .setMessage("Type a PC San Andreas cheat code, for example INEEDSOMEHELP.")
+                          .setView(input)
+                          .setPositiveButton("Enter", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface dialog, int which) {
+                                  nativeCheat(input.getText().toString());
+                              }
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              private static native void nativeCheat(String code);
+          }
+          '''.replace("@@DATA@@\n", data)
+
+          os.makedirs("/tmp/cheatmenu", exist_ok=True)
+          open("/tmp/cheatmenu/CheatMenu.java", "w").write(java)
+          print("cheat menu patch applied OK")
+          PY
+          then
+            touch /tmp/cheat.patched
+          else
+            cp /tmp/main.c.orig "$MAIN"
+            echo "cheat menu patch skipped"
+          fi
+
       - name: Cache SDL2
         uses: actions/cache@v4
         with:
@@ -121,7 +329,17 @@ jobs:
 
       - name: Build APK
         working-directory: port/android
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          if gradle assembleRelease --no-daemon --stacktrace; then
+            if [ -f /tmp/cheat.patched ]; then touch /tmp/cheat.ok; fi
+          elif [ -f /tmp/cheat.patched ]; then
+            echo "::warning::The build failed with the cheat menu. Building again without it."
+            cp /tmp/main.c.orig "$GITHUB_WORKSPACE/port/android/app/src/main/cpp/main.c"
+            rm -f /tmp/cheat.patched
+            gradle assembleRelease --no-daemon --stacktrace
+          else
+            exit 1
+          fi
 
       - name: Verify the 32-bit libraries
         run: |
@@ -170,6 +388,24 @@ jobs:
               if need not in libs:
                   sys.exit("the built app has no " + need)
 
+          extra_dex = None
+          if os.path.exists("/tmp/cheat.ok"):
+              try:
+                  sdk = os.environ["ANDROID_HOME"]
+                  jar = sdk + "/platforms/android-34/android.jar"
+                  os.makedirs("/tmp/cheatclasses", exist_ok=True)
+                  os.makedirs("/tmp/cheatdex", exist_ok=True)
+                  subprocess.check_call(["javac", "--release", "8", "-cp", jar,
+                                         "-d", "/tmp/cheatclasses", "/tmp/cheatmenu/CheatMenu.java"])
+                  classes = [os.path.join(r, f) for r, _, fs in os.walk("/tmp/cheatclasses")
+                             for f in fs if f.endswith(".class")]
+                  subprocess.check_call([sdk + "/build-tools/34.0.0/d8", "--lib", jar, "--min-api", "21",
+                                         "--output", "/tmp/cheatdex"] + classes)
+                  extra_dex = open("/tmp/cheatdex/classes.dex", "rb").read()
+                  print("cheat menu compiled:", len(extra_dex), "bytes")
+              except Exception as error:
+                  print("cheat menu skipped:", error)
+
           with zipfile.ZipFile(src) as zin, zipfile.ZipFile(unaligned, "w") as zout:
               for info in zin.infolist():
                   if info.filename.startswith("lib/") or info.is_dir():
@@ -182,6 +418,11 @@ jobs:
                   zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
                   zi.compress_type = zipfile.ZIP_STORED
                   zout.writestr(zi, libs[name])
+              if extra_dex and "classes2.dex" not in zin.namelist():
+                  zi = zipfile.ZipInfo("classes2.dex", date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zout.writestr(zi, extra_dex)
+                  print("cheat menu added to the app")
 
           bt = os.environ["ANDROID_HOME"] + "/build-tools/34.0.0"
           subprocess.check_call([bt + "/zipalign", "-p", "-f", "4", unaligned, aligned])
