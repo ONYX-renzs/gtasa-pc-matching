@@ -24,6 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The Android port's source is the zip you uploaded to this repository.
+      # This replaces the repository's own files with the zip's files.
       - name: Unpack the uploaded source zip
         run: |
           set -eu
@@ -38,19 +40,28 @@ jobs:
           test -f port/android/app/build.gradle
           echo "unpacked OK"
 
+      # The port is arm64-only on paper, but its 32-bit code path (the i386 Linux build)
+      # already exists. These three one-line edits switch the Android build to 32-bit ARM.
       - name: Patch the port for 32-bit ARM
         run: |
           set -eu
+          # 1. let the compat header accept 32-bit ARM (it only allows i386, x86-64, aarch64)
           sed -i 's/^#if !defined(__i386__) && !defined(__x86_64__) && !defined(__aarch64__)$/#if !defined(__i386__) \&\& !defined(__x86_64__) \&\& !defined(__aarch64__) \&\& !defined(__arm__)/' port/linux/include/gtasa_linux_compat.h
           grep -q 'defined(__arm__)' port/linux/include/gtasa_linux_compat.h
+          # 2. package the armeabi-v7a ABI instead of arm64-v8a
           sed -i "s/abiFilters 'arm64-v8a'/abiFilters 'armeabi-v7a'/" port/android/app/build.gradle
           grep -q "abiFilters 'armeabi-v7a'" port/android/app/build.gradle
+          # 3. build OpenAL Soft for armeabi-v7a
           sed -i 's/-DANDROID_ABI=arm64-v8a/-DANDROID_ABI=armeabi-v7a/' port/android/tools/fetch-openal.sh
           grep -q 'ANDROID_ABI=armeabi-v7a' port/android/tools/fetch-openal.sh
+          # 4. the game is C++, but the port only asks for -O2 on C files: ask for it on C++ too
           sed -i "s/cFlags '-O2'/cFlags '-O2'\n                cppFlags '-O2'/" port/android/app/build.gradle
           grep -q "cppFlags '-O2'" port/android/app/build.gradle
+          # 5. no lint check in the release build (it only slows the build down)
           sed -i "0,/^android {/s//android {\n    lint { checkReleaseBuilds false }/" port/android/app/build.gradle
           grep -q "checkReleaseBuilds false" port/android/app/build.gradle
+          # 6. pixel shaders in high precision (the port asks for half precision, which smears
+          #    tiled textures and can blow out colours on some phone GPUs)
           if [ "${{ inputs.highp }}" = "true" ]; then
             F=port/linux/renderer/RWMBR/SDK/rq/es2/RQES2ShaderBuilder.cpp
             sed -i 's/precision mediump float;/precision highp float;/g; s/varying mediump /varying highp /g' $F
@@ -61,6 +72,8 @@ jobs:
           fi
           echo "patched OK"
 
+      # The extra patches below are optional: if one of them does not compile, the build is
+      # repeated without them, so you always get an app. These are the files they change.
       - name: Add the cheat menu
         continue-on-error: true
         run: |
@@ -78,9 +91,9 @@ jobs:
           MAIN = "port/android/app/src/main/cpp/main.c"
           TC = "port/android/app/src/main/java/mu/alma/gtasa/port/TouchControlsView.java"
 
-          patch(MAIN,
-                "JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeRadarTap(JNIEnv *env, jclass clazz, jfloat x,\n",
-                r'''/* ---- the cheat menu (CheatMenu.java, added to the 1.1.1 app) --------------- */
+          # ------------------------------------------------------------ native side
+          patch(MAIN, "int main(int argc, char **argv)\n{\n",
+                r'''/* ---- the CHEATS button (CheatMenu.java, added to the 1.1.1 app) ----------- */
 
           JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_CheatMenu_nativeCheat(JNIEnv *env, jclass clazz, jstring code)
           {
@@ -96,56 +109,64 @@ jobs:
               }
           }
 
-          /* SELECT and START pressed together open the cheat menu. */
-          static int cheat_select_down;
-          static int cheat_start_down;
-          static int cheat_menu_ready = 1;
-
-          static void port_cheat_gesture(JNIEnv *env, int button, int down)
+          static void port_install_cheat_button(void)
           {
+              JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+              jobject activity = (jobject)SDL_AndroidGetActivity();
+              jclass activity_class;
+              jclass loader_class;
               jclass menu;
-              jmethodID show;
-              jobject activity;
+              jmethodID get_loader;
+              jmethodID load_class;
+              jmethodID install;
+              jobject loader = NULL;
+              jstring name;
 
-              if (button == SDL_CONTROLLER_BUTTON_BACK)
-                  cheat_select_down = down;
-              else if (button == SDL_CONTROLLER_BUTTON_START)
-                  cheat_start_down = down;
-              else
-                  return;
-              if (!cheat_select_down || !cheat_start_down) {
-                  if (!cheat_select_down && !cheat_start_down)
-                      cheat_menu_ready = 1;
+              if (!env || !activity) {
+                  fprintf(stderr, "cheat: no activity, so no cheat button\n");
                   return;
               }
-              if (!cheat_menu_ready)
-                  return;
-              cheat_menu_ready = 0;
-              /* the dialog takes the touches away, so the "up" events never come: start clean */
-              cheat_select_down = 0;
-              cheat_start_down = 0;
-              activity = (jobject)SDL_AndroidGetActivity();
-              menu = (*env)->FindClass(env, "mu/alma/gtasa/port/CheatMenu");
-              if (!menu) {
-                  (*env)->ExceptionClear(env);
-                  return;
+              activity_class = (*env)->GetObjectClass(env, activity);
+              get_loader = (*env)->GetMethodID(env, activity_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+              if (get_loader)
+                  loader = (*env)->CallObjectMethod(env, activity, get_loader);
+              if (loader) {
+                  loader_class = (*env)->GetObjectClass(env, loader);
+                  load_class = (*env)->GetMethodID(env, loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                  name = (*env)->NewStringUTF(env, "mu.alma.gtasa.port.CheatMenu");
+                  menu = NULL;
+                  if (load_class && name)
+                      menu = (jclass)(*env)->CallObjectMethod(env, loader, load_class, name);
+                  if ((*env)->ExceptionCheck(env)) {
+                      (*env)->ExceptionClear(env);
+                      menu = NULL;
+                  }
+                  if (menu) {
+                      install = (*env)->GetStaticMethodID(env, menu, "install", "(Landroid/app/Activity;)V");
+                      if (install) {
+                          (*env)->CallStaticVoidMethod(env, menu, install, activity);
+                          fprintf(stderr, "cheat: cheat button installed\n");
+                      }
+                  } else {
+                      fprintf(stderr, "cheat: the CheatMenu class is not in this app, so no cheat button\n");
+                  }
               }
-              show = (*env)->GetStaticMethodID(env, menu, "show", "(Landroid/app/Activity;)V");
-              if (show && activity)
-                  (*env)->CallStaticVoidMethod(env, menu, show, activity);
-              if ((*env)->ExceptionCheck(env))
+              if ((*env)->ExceptionCheck(env)) {
                   (*env)->ExceptionClear(env);
-              if (activity)
-                  (*env)->DeleteLocalRef(env, activity);
-              (*env)->DeleteLocalRef(env, menu);
+                  fprintf(stderr, "cheat: error while installing the cheat button\n");
+              }
+              (*env)->DeleteLocalRef(env, activity);
           }
 
-          JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeRadarTap(JNIEnv *env, jclass clazz, jfloat x,
+          int main(int argc, char **argv)
+          {
           ''')
 
-          patch(MAIN, "    (void)env;\n    (void)clazz;\n    PortVirtualPadButton((int)button, down ? 1 : 0);\n}\n",
-                "    (void)clazz;\n    port_cheat_gesture(env, (int)button, down ? 1 : 0);\n    PortVirtualPadButton((int)button, down ? 1 : 0);\n}\n")
+          patch(MAIN, "    result = gtasa_main(1, args);\n",
+                "    port_install_cheat_button();\n    result = gtasa_main(1, args);\n")
 
+          # ------------------------------------------------------------- java side
+          # The cheat list is taken from the 1.0.6 source: all 87 cheats of the game.
           src = open(TC).read()
           a = src.index("    private static final String[] CHEAT_GROUPS = {")
           b = src.index("    private static int cheatCount(int group) {")
@@ -155,15 +176,28 @@ jobs:
 
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.content.Context;
           import android.content.DialogInterface;
+          import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.text.InputType;
+          import android.util.DisplayMetrics;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
           import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
 
           import java.util.ArrayList;
           import java.util.List;
 
-          /** The 1.0.6 cheat menu, opened with SELECT + START on top of the 1.1.1 screens. */
+          /** A CHEATS button on top of the 1.1.1 screens: tap it for the cheat list, drag it to move it. */
           public final class CheatMenu {
+              private static TextView buttonView;
+
               private CheatMenu() {
               }
 
@@ -177,13 +211,90 @@ jobs:
                   return count;
               }
 
-              public static void show(final Activity activity) {
+              public static void install(final Activity activity) {
                   activity.runOnUiThread(new Runnable() {
                       @Override
                       public void run() {
-                          showGroups(activity);
+                          if (buttonView == null || buttonView.getParent() == null)
+                              addButton(activity);
                       }
                   });
+              }
+
+              private static int clamp(float value, int low, int high) {
+                  if (high < low)
+                      high = low;
+                  return (int) Math.max(low, Math.min(high, value));
+              }
+
+              private static void addButton(final Activity activity) {
+                  final DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+                  final TextView view = new TextView(activity);
+                  view.setText("CHEATS");
+                  view.setTextColor(0xFFFFFFFF);
+                  view.setTextSize(12f);
+                  view.setTypeface(Typeface.DEFAULT_BOLD);
+                  view.setGravity(Gravity.CENTER);
+                  int pad = (int) (8 * metrics.density);
+                  view.setPadding(pad * 2, pad, pad * 2, pad);
+                  GradientDrawable background = new GradientDrawable();
+                  background.setColor(0x99202228);
+                  background.setStroke((int) Math.max(1f, metrics.density), 0xCCFFFFFF);
+                  background.setCornerRadius(100 * metrics.density);
+                  view.setBackground(background);
+
+                  final FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT);
+                  final SharedPreferences prefs = activity.getSharedPreferences("cheat_button", Context.MODE_PRIVATE);
+                  params.leftMargin = (int) (prefs.getFloat("x", 0.44f) * metrics.widthPixels);
+                  params.topMargin = (int) (prefs.getFloat("y", 0.20f) * metrics.heightPixels);
+
+                  view.setOnTouchListener(new View.OnTouchListener() {
+                      private float downX;
+                      private float downY;
+                      private int startLeft;
+                      private int startTop;
+                      private boolean moved;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent event) {
+                          switch (event.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  downX = event.getRawX();
+                                  downY = event.getRawY();
+                                  startLeft = params.leftMargin;
+                                  startTop = params.topMargin;
+                                  moved = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE: {
+                                  float dx = event.getRawX() - downX;
+                                  float dy = event.getRawY() - downY;
+                                  if (!moved && Math.hypot(dx, dy) > 12 * metrics.density)
+                                      moved = true;
+                                  if (moved) {
+                                      params.leftMargin = clamp(startLeft + dx, 0, metrics.widthPixels - v.getWidth());
+                                      params.topMargin = clamp(startTop + dy, 0, metrics.heightPixels - v.getHeight());
+                                      v.setLayoutParams(params);
+                                  }
+                                  return true;
+                              }
+                              case MotionEvent.ACTION_UP:
+                                  if (moved) {
+                                      prefs.edit()
+                                              .putFloat("x", params.leftMargin / (float) metrics.widthPixels)
+                                              .putFloat("y", params.topMargin / (float) metrics.heightPixels)
+                                              .apply();
+                                  } else {
+                                      showGroups(activity);
+                                  }
+                                  return true;
+                              default:
+                                  return true;
+                          }
+                      }
+                  });
+                  activity.addContentView(view, params);
+                  buttonView = view;
               }
 
               private static void showGroups(final Activity activity) {
@@ -260,13 +371,13 @@ jobs:
 
           os.makedirs("/tmp/cheatmenu", exist_ok=True)
           open("/tmp/cheatmenu/CheatMenu.java", "w").write(java)
-          print("cheat menu patch applied OK")
+          print("cheat button patch applied OK")
           PY
           then
             touch /tmp/cheat.patched
           else
             cp /tmp/main.c.orig "$MAIN"
-            echo "cheat menu patch skipped"
+            echo "Cheat button: NOT added (the patch did not apply)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Cache SDL2
@@ -331,9 +442,10 @@ jobs:
         working-directory: port/android
         run: |
           if gradle assembleRelease --no-daemon --stacktrace; then
-            if [ -f /tmp/cheat.patched ]; then touch /tmp/cheat.ok; fi
+          if [ -f /tmp/cheat.patched ]; then touch /tmp/cheat.ok; fi
           elif [ -f /tmp/cheat.patched ]; then
-            echo "::warning::The build failed with the cheat menu. Building again without it."
+            echo "::warning::The build failed with the cheat button. Building again without it."
+            echo "Cheat button: NOT in this app (its native part did not compile)" >> "$GITHUB_STEP_SUMMARY"
             cp /tmp/main.c.orig "$GITHUB_WORKSPACE/port/android/app/src/main/cpp/main.c"
             rm -f /tmp/cheat.patched
             gradle assembleRelease --no-daemon --stacktrace
@@ -374,6 +486,13 @@ jobs:
           python3 - <<'PY'
           import glob, os, subprocess, sys, zipfile
 
+          def note(text):
+              print(text)
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a") as f:
+                      f.write(text + "\n\n")
+
           src = sorted(glob.glob("*.apk"))[0]
           built = "port/android/app/build/outputs/apk/release/app-release.apk"
           unaligned = "/tmp/hybrid-unaligned.apk"
@@ -395,16 +514,21 @@ jobs:
                   jar = sdk + "/platforms/android-34/android.jar"
                   os.makedirs("/tmp/cheatclasses", exist_ok=True)
                   os.makedirs("/tmp/cheatdex", exist_ok=True)
-                  subprocess.check_call(["javac", "--release", "8", "-cp", jar,
-                                         "-d", "/tmp/cheatclasses", "/tmp/cheatmenu/CheatMenu.java"])
-                  classes = [os.path.join(r, f) for r, _, fs in os.walk("/tmp/cheatclasses")
+                  r = subprocess.run(["javac", "--release", "8", "-cp", jar, "-d", "/tmp/cheatclasses",
+                                      "/tmp/cheatmenu/CheatMenu.java"], capture_output=True, text=True)
+                  if r.returncode:
+                      raise RuntimeError("javac: " + (r.stdout + r.stderr)[-700:])
+                  classes = [os.path.join(d, f) for d, _, fs in os.walk("/tmp/cheatclasses")
                              for f in fs if f.endswith(".class")]
-                  subprocess.check_call([sdk + "/build-tools/34.0.0/d8", "--lib", jar, "--min-api", "21",
-                                         "--output", "/tmp/cheatdex"] + classes)
+                  r = subprocess.run([sdk + "/build-tools/34.0.0/d8", "--lib", jar, "--min-api", "21",
+                                      "--output", "/tmp/cheatdex"] + classes, capture_output=True, text=True)
+                  if r.returncode:
+                      raise RuntimeError("d8: " + (r.stdout + r.stderr)[-700:])
                   extra_dex = open("/tmp/cheatdex/classes.dex", "rb").read()
-                  print("cheat menu compiled:", len(extra_dex), "bytes")
               except Exception as error:
-                  print("cheat menu skipped:", error)
+                  note("Cheat button: NOT in this app (the menu did not compile): " + str(error))
+          else:
+              note("Cheat button: NOT in this app (no native part)")
 
           with zipfile.ZipFile(src) as zin, zipfile.ZipFile(unaligned, "w") as zout:
               for info in zin.infolist():
@@ -422,7 +546,7 @@ jobs:
                   zi = zipfile.ZipInfo("classes2.dex", date_time=(2026, 1, 1, 0, 0, 0))
                   zi.compress_type = zipfile.ZIP_DEFLATED
                   zout.writestr(zi, extra_dex)
-                  print("cheat menu added to the app")
+                  note("Cheat button: IN this app (a CHEATS button on the game screen)")
 
           bt = os.environ["ANDROID_HOME"] + "/build-tools/34.0.0"
           subprocess.check_call([bt + "/zipalign", "-p", "-f", "4", unaligned, aligned])
@@ -457,3 +581,4 @@ jobs:
           name: gtasa-android-armv7-1.1.1-apk
           path: port/android/app/build/outputs/apk/release/GTA-SA-Port-1.1.1-armv7.apk
           if-no-files-found: error
+          
